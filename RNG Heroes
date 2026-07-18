@@ -1,6 +1,6 @@
 --[[
   RNG Heroes — NexusLib executor script
-  Version: 1.3.0
+  Version: 1.3.2
   PlaceId: 108307565942574
 
   AUTO EXECUTE (Anime Squadron pattern):
@@ -8,11 +8,12 @@
     re-armed on OnTeleport / BindToClose. Optional autoexec reconnect loader.
     Min arm interval gated in _G to avoid double-queue.
 
-  AUTO REJOIN PRIVATE:
-    When in a VIP/private server, JobId + PrivateServerId are saved.
-    If you land in a public server (PrivateServerId == ""), teleports back via
-    TeleportToPrivateServer (saved/pasted access code) or TeleportToPlaceInstance
-    (saved JobId). Paste invite link or raw code in Utility.
+  AUTO REJOIN PRIVATE (client-safe):
+    Never read PrivateServerId / PrivateServerOwnerId (server-only).
+    Never call TeleportToPrivateServer (server-only).
+    Save game.JobId via Utility button while in your private server.
+    If Auto Rejoin is on and current JobId ≠ saved JobId, rejoin via
+    TeleportToPlaceInstance(placeId, savedJobId). VIP code field is docs-only.
 
   Remotes / paths traced from dump (108307565942574_RNG_Heroes_*_full_dump.txt):
   ---------------------------------------------------------------------------
@@ -38,7 +39,7 @@
                  Config: AutoLootDelaySeconds=0.6, LootMagnetTweenSeconds=1, LootPickupScanHz=10
                  Server pickup: player near loot LandPos (NOT visual CFrame). LootDelta
                  kind "PickedUp" + pickerPos drives client animatePickup → HRP.
-                 Auto pickup: TP player to each LandPos within MagnetRange, wait scan tick.
+                 Auto pickup: TP or walk (WalkToLoot) to each LandPos within MagnetRange.
   Power Rolls:   PlayerGui.Main.Bottom.PowerRoll (ImageButton) — IsMax "MAX", ClickToUse
                  "(Click to Use)", Boost "xN.N"; FireServer("SetPowerArmed", bool)
                  InvokeServer("GetPowerState") → { charge, capacity, armed, uses }
@@ -62,7 +63,7 @@
                  Default {20,1}. Client auto-roll wait: 0.1 / RollSpeedMul
 ]]
 
-local SCRIPT_VERSION = "1.3.0"
+local SCRIPT_VERSION = "1.3.2"
 
 -- Raw URL this script is hosted at (auto-execute / queue_on_teleport)
 local SCRIPT_URL = "https://raw.githubusercontent.com/headshot7535-png/RNG-Heroes/refs/heads/main/RNG%20Heroes"
@@ -195,6 +196,8 @@ local Defaults = {
 	AutoNextArea = false,
 	AutoEquipBest = false,
 	AutoPickup = false,
+	WalkToLoot = false, -- when AutoPickup: Humanoid:MoveTo LandPos instead of CFrame TP
+	WalkToNextArea = false, -- when AutoNextArea: walk to zone Spawn instead of TeleportToZone+CF
 	AutoPrestige = false,
 	AutoPrestigeUpgrades = false,
 	AutoIndexUpgrade = false,
@@ -219,11 +222,11 @@ local Defaults = {
 	AutoExecute = true,
 	AutoexecInstall = false,
 	ScriptUrl = SCRIPT_URL,
-	-- Private server rejoin
+	-- Private server rejoin (JobId only — client-safe)
 	AutoRejoinPrivate = true,
-	PrivateServerCode = "", -- invite link or raw access / link code
-	PrivateJobId = "", -- last JobId while in private
-	PrivateServerIdSaved = "",
+	PrivateServerCode = "", -- invite link / code (docs only; rejoin uses JobId)
+	PrivateJobId = "", -- JobId saved while in your private server
+	PrivateServerIdSaved = "", -- legacy (unused; never read game.PrivateServerId)
 }
 
 local S = {}
@@ -261,6 +264,8 @@ local function loadSettings()
 	S.AutoNextArea = sanitizeBool(data.AutoNextArea, Defaults.AutoNextArea)
 	S.AutoEquipBest = sanitizeBool(data.AutoEquipBest, Defaults.AutoEquipBest)
 	S.AutoPickup = sanitizeBool(data.AutoPickup, Defaults.AutoPickup)
+	S.WalkToLoot = sanitizeBool(data.WalkToLoot, Defaults.WalkToLoot)
+	S.WalkToNextArea = sanitizeBool(data.WalkToNextArea, Defaults.WalkToNextArea)
 	S.AutoPrestige = sanitizeBool(data.AutoPrestige, Defaults.AutoPrestige)
 	S.AutoPrestigeUpgrades = sanitizeBool(data.AutoPrestigeUpgrades, Defaults.AutoPrestigeUpgrades)
 	S.AutoIndexUpgrade = sanitizeBool(data.AutoIndexUpgrade, Defaults.AutoIndexUpgrade)
@@ -1263,6 +1268,64 @@ local function getHighestUnlockedZone(unlocked)
 	return best
 end
 
+----------------------------------------------------------------
+-- Walk helpers (Humanoid:MoveTo — open maps; timeout then skip / TP fallback)
+----------------------------------------------------------------
+local WALK_REISSUE_SEC = 1.0
+local WALK_TIMEOUT_LOOT = 14
+local WALK_TIMEOUT_ZONE = 40
+
+local function getCharRootHum()
+	local char = LP.Character
+	if not char then return nil, nil, nil end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return char, root, hum
+end
+
+-- Walk to world position. Returns true on arrive, false on timeout/cancel/no char.
+-- cancelFn() → true aborts early. Does not leave MoveTo stuck forever (timeout).
+local function walkToPosition(targetPos, opts)
+	opts = opts or {}
+	local timeout = opts.timeout or 20
+	local arriveDist = opts.arriveDist or 5
+	local label = opts.label
+	local cancelFn = opts.cancelFn
+	local start = os.clock()
+	local lastIssue = -1e9
+
+	while alive() do
+		if cancelFn and cancelFn() then
+			return false
+		end
+		local _, root, hum = getCharRootHum()
+		if not root or not hum or hum.Health <= 0 then
+			return false
+		end
+		local dist = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
+		if dist <= arriveDist then
+			pcall(function()
+				hum:MoveTo(root.Position)
+			end)
+			return true
+		end
+		if (os.clock() - start) >= timeout then
+			return false
+		end
+		if (os.clock() - lastIssue) >= WALK_REISSUE_SEC then
+			if label then
+				status(label)
+			end
+			pcall(function()
+				hum:MoveTo(Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
+			end)
+			lastIssue = os.clock()
+		end
+		task.wait(0.12)
+	end
+	return false
+end
+
 local function teleportToZoneLocal(zoneId, force)
 	-- dump client.Zones.tpToZone: FireServer("TeleportToZone") then HRP → Zones[id].Spawn
 	zoneId = tostring(zoneId)
@@ -1299,6 +1362,51 @@ local function teleportToZoneLocal(zoneId, force)
 		dbg("TeleportToZone local Spawn missing for", zoneId)
 	end
 	return didLocal
+end
+
+-- Travel to zone: walk to Spawn when WalkToNextArea, else TeleportToZone + CF.
+-- On walk timeout (far island / blocked), fall back to TP with status message.
+local function travelToZone(zoneId, force)
+	zoneId = tostring(zoneId)
+	local label = zoneDisplayName(zoneId)
+	local cur = getCurrentZoneId()
+	if not force and cur == zoneId then
+		return true
+	end
+
+	if not S.WalkToNextArea then
+		status("TeleportToZone: " .. label)
+		return teleportToZoneLocal(zoneId, true)
+	end
+
+	local spawn = getZoneSpawnPart(zoneId)
+	if not spawn then
+		status("Walk to " .. label .. " — Spawn missing, TPing")
+		return teleportToZoneLocal(zoneId, true)
+	end
+
+	local target = spawn.Position + Vector3.new(0, 0, 0)
+	status("walking to " .. label)
+	local arrived = walkToPosition(target, {
+		timeout = WALK_TIMEOUT_ZONE,
+		arriveDist = 8,
+		label = "walking to " .. label,
+		cancelFn = function()
+			return not alive() or not S.AutoNextArea
+		end,
+	})
+	if arrived then
+		-- Soft-sync zone with server after walking onto Spawn (rate-limited)
+		if remoteReady("TeleportToZone") then
+			fireR("TeleportToZone", zoneId)
+			_session.lastTpZone = zoneId
+			_session.lastTpAt = os.clock()
+		end
+		return true
+	end
+
+	status("Walk to " .. label .. " timed out — falling back to TP")
+	return teleportToZoneLocal(zoneId, true)
 end
 
 local function loopAutoNextArea()
@@ -1389,14 +1497,14 @@ local function loopAutoNextArea()
 							if type(state2) == "table" and type(state2.unlocked) == "table" and state2.unlocked[nextLocked] == true then
 								_session.unlockedZone[nextLocked] = true
 							end
-							status("TeleportToZone: " .. label)
-							teleportToZoneLocal(nextLocked, true)
-							-- retry local TP once after attribute/replication lag
+							travelToZone(nextLocked, true)
+							-- retry once after attribute/replication lag
 							task.wait(0.35)
 							if getCurrentZoneId() ~= nextLocked then
-								teleportToZoneLocal(nextLocked, true)
+								travelToZone(nextLocked, true)
 							end
-							notify("Area", "Unlocked + teleported: " .. label, 3, "success")
+							local mode = S.WalkToNextArea and "walked" or "teleported"
+							notify("Area", "Unlocked + " .. mode .. ": " .. label, 3, "success")
 						else
 							_session.unlockedZone[nextLocked] = os.clock()
 							status("Auto Area: unlock throttled, retry…")
@@ -1408,7 +1516,7 @@ local function loopAutoNextArea()
 						if cur ~= highest then
 							local label = zoneDisplayName(highest)
 							status("Moving to " .. label .. (waitReason and (" | " .. waitReason) or ""))
-							teleportToZoneLocal(highest, true)
+							travelToZone(highest, true)
 							task.wait(math.max(0.8, S.AreaDelay))
 						else
 							status(waitReason or ("Auto Area: at " .. zoneDisplayName(highest)))
@@ -1562,7 +1670,7 @@ end
 -- Auto Pickup (dump: no Collect remote — server magnet only)
 -- Client Workspace.Loot models bob at LandPos (BobConn). Moving visuals to HRP does NOT
 -- grant loot — server checks player vs LandPos within MagnetRange (StatKeys default 10),
--- then fires LootDelta kind "PickedUp". We TP the player to each LandPos and wait a scan tick.
+-- then fires LootDelta kind "PickedUp". We TP or walk (WalkToLoot) to each LandPos and wait a scan tick.
 local MAGNET_RANGE_DEFAULT = 10
 local LOOT_SCAN_WAIT = 0.15 -- LootPickupScanHz=10 → ≥0.1s; small buffer
 
@@ -1762,7 +1870,7 @@ local function loopAutoPickup()
 					else
 						local waitAtLoot = math.max(LOOT_SCAN_WAIT, sanitizeNum(S.PickupDelay, Defaults.PickupDelay, 0.05, 5))
 						local pickedBefore = _session.lootPicked or 0
-						local didTp = false
+						local didTravel = false
 
 						for i, t in ipairs(targets) do
 							if not alive() or not S.AutoPickup then break end
@@ -1775,17 +1883,40 @@ local function loopAutoPickup()
 								local land = resolveLootLandPos(t.inst, refreshLootLandCache()) or t.land
 								local dist = (root.Position - land).Magnitude
 								if dist > magnetRange * 0.85 then
-									status(string.format("picking loot %d/%d", i, #targets))
-									local savedCF = root.CFrame
-									local okTp = pcall(function()
-										root.CFrame = CFrame.new(land + Vector3.new(0, 3, 0))
-									end)
-									if not okTp then
-										pcall(function() root.CFrame = savedCF end)
-										_session.lootVisited[t.key] = os.clock() + 2
+									local arrived = false
+									if S.WalkToLoot then
+										status(string.format("walking to loot %d/%d", i, #targets))
+										arrived = walkToPosition(land, {
+											timeout = WALK_TIMEOUT_LOOT,
+											arriveDist = math.max(3, magnetRange * 0.8),
+											label = string.format("walking to loot %d/%d", i, #targets),
+											cancelFn = function()
+												return not alive() or not S.AutoPickup
+													or not (t.inst and t.inst.Parent)
+											end,
+										})
+										if not arrived then
+											-- timeout / cancel — skip briefly, try next loot
+											_session.lootVisited[t.key] = os.clock() + 2.5
+											status(string.format("walk loot timeout — skip %d/%d", i, #targets))
+										else
+											didTravel = true
+											task.wait(waitAtLoot)
+										end
 									else
-										didTp = true
-										task.wait(waitAtLoot)
+										status(string.format("picking loot %d/%d", i, #targets))
+										local savedCF = root.CFrame
+										local okTp = pcall(function()
+											root.CFrame = CFrame.new(land + Vector3.new(0, 3, 0))
+										end)
+										if not okTp then
+											pcall(function() root.CFrame = savedCF end)
+											_session.lootVisited[t.key] = os.clock() + 2
+										else
+											arrived = true
+											didTravel = true
+											task.wait(waitAtLoot)
+										end
 									end
 								else
 									-- Already inside MagnetRange — let server scan tick
@@ -1805,7 +1936,7 @@ local function loopAutoPickup()
 						local pickedNow = (_session.lootPicked or 0) - pickedBefore
 						if pickedNow > 0 then
 							status(string.format("picked %d loot (total %d)", pickedNow, _session.lootPicked or 0))
-						elseif not didTp then
+						elseif not didTravel then
 							task.wait(0.15)
 						end
 					end
@@ -2189,41 +2320,34 @@ pcall(function()
 	end)
 end)
 
--- Private server helpers (TeleportToPrivateServer / TeleportToPlaceInstance)
-local function isInPrivateServer()
-	local psid = tostring(game.PrivateServerId or "")
-	return psid ~= ""
+-- Private server helpers (client-safe: JobId + TeleportToPlaceInstance only)
+-- Never read game.PrivateServerId / PrivateServerOwnerId (server-only warnings).
+-- Never call TeleportToPrivateServer (server-only).
+local PRIVATE_REJOIN_CD = 20 -- seconds between rejoin attempts (hard throttle)
+
+local function currentJobId()
+	return tostring(game.JobId or "")
 end
 
-local function parsePrivateServerCode(raw)
-	if type(raw) ~= "string" then return "" end
-	raw = raw:gsub("^%s+", ""):gsub("%s+$", "")
-	if raw == "" then return "" end
-	local link = raw:match("[?&]privateServerLinkCode=([%w%-%_]+)")
-	if link then return link end
-	local share = raw:match("[?&]code=([%w%-%_]+)")
-	if share and (raw:find("ServerFollow", 1, true) or raw:find("share", 1, true)) then
-		return share
+local function getSavedPrivateJobId()
+	local job = S.PrivateJobId
+	if (not job or job == "") and type(_G.RNGHeroes_PrivateJobId) == "string" then
+		job = _G.RNGHeroes_PrivateJobId
 	end
-	if raw:find("https?://", 1) then
-		return ""
-	end
-	return raw
+	return tostring(job or "")
 end
 
-local function rememberPrivateServerContext(forceSave)
-	if not isInPrivateServer() then return false end
-	local job = tostring(game.JobId or "")
-	local psid = tostring(game.PrivateServerId or "")
-	local changed = false
-	if job ~= "" and job ~= S.PrivateJobId then
-		S.PrivateJobId = job
-		changed = true
-	end
-	if psid ~= "" and psid ~= S.PrivateServerIdSaved then
-		S.PrivateServerIdSaved = psid
-		changed = true
-	end
+local function isOnSavedPrivateJob()
+	local saved = getSavedPrivateJobId()
+	if saved == "" then return false end
+	return currentJobId() == saved
+end
+
+local function saveCurrentJobId(forceSave)
+	local job = currentJobId()
+	if job == "" then return false end
+	local changed = job ~= S.PrivateJobId
+	S.PrivateJobId = job
 	syncReexecFlags()
 	if changed or forceSave then
 		saveSettingsDebounced()
@@ -2233,48 +2357,27 @@ end
 
 local _privateRejoinAt = 0
 local function tryRejoinPrivateServer()
-	if isInPrivateServer() then
-		return false, "already private"
+	local saved = getSavedPrivateJobId()
+	if saved == "" then
+		return false, "save JobId while in your private server"
+	end
+	if currentJobId() == saved then
+		return false, "already on saved JobId"
 	end
 	local now = os.clock()
-	if (now - _privateRejoinAt) < 8 then
+	if (now - _privateRejoinAt) < PRIVATE_REJOIN_CD then
 		return false, "cooldown"
 	end
-	local code = parsePrivateServerCode(S.PrivateServerCode)
-	if code == "" and type(_G.RNGHeroes_PrivateServerCode) == "string" then
-		code = parsePrivateServerCode(_G.RNGHeroes_PrivateServerCode)
-	end
-	local job = S.PrivateJobId
-	if (not job or job == "") and type(_G.RNGHeroes_PrivateJobId) == "string" then
-		job = _G.RNGHeroes_PrivateJobId
-	end
-	job = tostring(job or "")
+	_privateRejoinAt = now
 	local placeId = game.PlaceId
-
-	if code ~= "" then
-		_privateRejoinAt = now
-		local ok, err = pcall(function()
-			TeleportService:TeleportToPrivateServer(placeId, code, { LP })
-		end)
-		if ok then
-			return true, "TeleportToPrivateServer"
-		end
-		dbg("TeleportToPrivateServer failed", err)
+	local ok, err = pcall(function()
+		TeleportService:TeleportToPlaceInstance(placeId, saved, LP)
+	end)
+	if ok then
+		return true, "TeleportToPlaceInstance"
 	end
-
-	if job ~= "" then
-		_privateRejoinAt = now
-		local ok, err = pcall(function()
-			TeleportService:TeleportToPlaceInstance(placeId, job, LP)
-		end)
-		if ok then
-			return true, "TeleportToPlaceInstance"
-		end
-		dbg("TeleportToPlaceInstance failed", err)
-		return false, err or "TeleportToPlaceInstance failed"
-	end
-
-	return false, "need PrivateServerCode or PrivateJobId"
+	dbg("TeleportToPlaceInstance failed", err)
+	return false, tostring(err or "TeleportToPlaceInstance failed")
 end
 
 local function setupAutoExecuteAndPrivateRejoin()
@@ -2297,37 +2400,30 @@ local function setupAutoExecuteAndPrivateRejoin()
 		end
 	end))
 	addThread(task.spawn(function()
-		rememberPrivateServerContext(true)
 		while alive() do
-			if isInPrivateServer() then
-				rememberPrivateServerContext(false)
+			if not S.AutoRejoinPrivate then
 				task.wait(2)
-			elseif S.AutoRejoinPrivate then
-				local hasCode = parsePrivateServerCode(S.PrivateServerCode) ~= ""
-					or (type(_G.RNGHeroes_PrivateServerCode) == "string" and parsePrivateServerCode(_G.RNGHeroes_PrivateServerCode) ~= "")
-				local hasJob = (type(S.PrivateJobId) == "string" and S.PrivateJobId ~= "")
-					or (type(_G.RNGHeroes_PrivateJobId) == "string" and _G.RNGHeroes_PrivateJobId ~= "")
-				if hasCode or hasJob then
-					status("Public server detected — rejoining private…")
+			else
+				local saved = getSavedPrivateJobId()
+				if saved == "" then
+					status("Private rejoin — save JobId while in your private server")
+					task.wait(5)
+				elseif isOnSavedPrivateJob() then
+					task.wait(3)
+				else
+					status("Wrong server — rejoining saved JobId…")
 					local ok, how = tryRejoinPrivateServer()
 					if ok then
 						status("Rejoin private via " .. tostring(how))
 						notify("Private Server", "Rejoining via " .. tostring(how), 4, "info")
 						if S.AutoExecute then pcall(armReexec) end
-						task.wait(12)
-					else
-						if how ~= "cooldown" then
-							status("Private rejoin: " .. tostring(how))
-							dbg("private rejoin", how)
-						end
-						task.wait(4)
+					elseif how ~= "cooldown" then
+						status("Private rejoin: " .. tostring(how))
+						dbg("private rejoin", how)
 					end
-				else
-					status("Public server — set Private Server Code in Utility")
-					task.wait(5)
+					-- Hard throttle: never retry every second even on failure
+					task.wait(PRIVATE_REJOIN_CD)
 				end
-			else
-				task.wait(2)
 			end
 		end
 	end))
@@ -2454,17 +2550,45 @@ TabMain:Toggle("Auto Next Area", "Unlock / move to next zone", S.AutoNextArea, f
 	saveSettingsDebounced()
 end)
 
+TabMain:Toggle(
+	"Walk To Next Area",
+	"When Auto Next Area moves zones: walk to Spawn (TP fallback on timeout). Off = TeleportToZone + CF",
+	S.WalkToNextArea,
+	function(on)
+		S.WalkToNextArea = on == true
+		status(on and "Walk To Next Area ON" or "Walk To Next Area OFF (teleport)")
+		saveSettingsDebounced()
+	end
+)
+
 TabMain:Toggle("Auto Equip Best Heroes", "Equip strongest heroes each cycle", S.AutoEquipBest, function(on)
 	S.AutoEquipBest = on == true
 	status(on and "Auto Equip Best ON" or "Auto Equip Best OFF")
 	saveSettingsDebounced()
 end)
 
-TabMain:Toggle("Auto Pick Up Loot", "TP to each loot LandPos so server MagnetRange collects it", S.AutoPickup, function(on)
-	S.AutoPickup = on == true
-	status(on and "Auto Pickup ON (TP→LandPos)" or "Auto Pickup OFF")
-	saveSettingsDebounced()
-end)
+TabMain:Toggle(
+	"Auto Pick Up Loot",
+	"Move to each loot LandPos so server MagnetRange collects it (see Walk To Loot)",
+	S.AutoPickup,
+	function(on)
+		S.AutoPickup = on == true
+		local mode = S.WalkToLoot and "walk" or "TP"
+		status(on and ("Auto Pickup ON (" .. mode .. "→LandPos)") or "Auto Pickup OFF")
+		saveSettingsDebounced()
+	end
+)
+
+TabMain:Toggle(
+	"Walk To Loot",
+	"When Auto Pickup is on: Humanoid walk to LandPos. Off = CFrame teleport (faster)",
+	S.WalkToLoot,
+	function(on)
+		S.WalkToLoot = on == true
+		status(on and "Walk To Loot ON" or "Walk To Loot OFF (teleport)")
+		saveSettingsDebounced()
+	end
+)
 
 TabMain:Toggle("Auto Prestige", "Prestige when ready", S.AutoPrestige, function(on)
 	S.AutoPrestige = on == true
@@ -2562,7 +2686,8 @@ end)
 TabUtil:Section("Info")
 TabUtil:Paragraph(
 	"Remotes live under ReplicatedStorage.Remotes (Network module). "
-		.. "Loot: no Collect remote — Auto Pickup TPs you to each loot LandPos (server MagnetRange). "
+		.. "Loot: no Collect remote — Auto Pickup TPs or walks (Walk To Loot) to each LandPos (server MagnetRange). "
+		.. "Walk To Next Area: walk to zone Spawn instead of TeleportToZone (TP fallback on timeout). "
 		.. "Power Rolls: Main.Bottom.PowerRoll → SetPowerArmed; MAX = IsMax.Visible / charge>=capacity. "
 		.. "Click Attack: ReportClickAttack(zone, slot, pos); upgrade id \"Click Attack\" (ClickAttackUnlocked). "
 		.. "Prestige tree: PurchasePrestigeUpgrade / GetPrestigeUpgrades (PrestigeTokens). "
@@ -2576,7 +2701,9 @@ TabUtil:Button("🔄", "Refresh Status", "Show gold / level / zone", Color3.from
 	local gld = getGold()
 	local lv = getLevel()
 	local zone = tostring(LP:GetAttribute("CurrentZone") or "?")
-	local srv = isInPrivateServer() and "private" or "public"
+	local saved = getSavedPrivateJobId()
+	local srv = (saved == "") and "JobId unset"
+		or (isOnSavedPrivateJob() and "on saved JobId" or "wrong JobId")
 	local msg = string.format("Gold=%s | Lv=%s | Zone=%s | Server=%s", tostring(gld), tostring(lv), zone, srv)
 	status(msg)
 	notify("Status", msg, 4, "info")
@@ -2655,7 +2782,7 @@ end)
 TabUtil:Section("Private server")
 TabUtil:Toggle(
 	"Auto Rejoin Private Server",
-	"If you land in a public server, teleport back using saved code / JobId",
+	"If current JobId ≠ saved JobId, TeleportToPlaceInstance back (client-safe)",
 	S.AutoRejoinPrivate,
 	function(on)
 		S.AutoRejoinPrivate = on == true
@@ -2666,7 +2793,7 @@ TabUtil:Toggle(
 )
 TabUtil:Input(
 	"Private Server Code",
-	"VIP invite link or raw access/link code (saved to settings + _G)",
+	"Docs only — VIP invite/code (rejoin uses saved JobId, not TeleportToPrivateServer)",
 	"paste link or code…",
 	S.PrivateServerCode,
 	function(txt)
@@ -2676,20 +2803,27 @@ TabUtil:Input(
 	end
 )
 TabUtil:Label(
-	isInPrivateServer()
-			and ("In private ✓ JobId saved when present")
-		or ("Public — will rejoin if code/JobId saved")
+	(getSavedPrivateJobId() == "")
+			and "No JobId saved — click Save while in your private server"
+		or (isOnSavedPrivateJob()
+			and ("On saved JobId ✓ " .. tostring(S.PrivateJobId):sub(1, 12) .. "…")
+			or ("Wrong JobId — will rejoin " .. tostring(S.PrivateJobId):sub(1, 12) .. "…"))
 )
-TabUtil:Button("📌", "Save current private JobId", "Capture JobId/PrivateServerId from this server", Color3.fromRGB(74, 222, 128), function()
-	if rememberPrivateServerContext(true) then
+TabUtil:Button("📌", "Save current JobId", "Save game.JobId from this server (use while in your PS)", Color3.fromRGB(74, 222, 128), function()
+	if saveCurrentJobId(true) then
 		notify("Private Server", "Saved JobId=" .. tostring(S.PrivateJobId):sub(1, 12) .. "…", 3, "success")
+		status("Saved private JobId")
 	else
-		notify("Private Server", "Not in a private server (PrivateServerId empty).", 3, "warn")
+		notify("Private Server", "JobId empty — try again in a live server.", 3, "warn")
 	end
 end)
-TabUtil:Button("🚪", "Rejoin Private Now", "Force TeleportToPrivateServer / TeleportToPlaceInstance", Color3.fromRGB(251, 191, 36), function()
-	if isInPrivateServer() then
-		notify("Private Server", "Already in a private server.", 3, "info")
+TabUtil:Button("🚪", "Rejoin Private Now", "TeleportToPlaceInstance to saved JobId (throttled)", Color3.fromRGB(251, 191, 36), function()
+	if isOnSavedPrivateJob() then
+		notify("Private Server", "Already on saved JobId.", 3, "info")
+		return
+	end
+	if getSavedPrivateJobId() == "" then
+		notify("Private Server", "Save JobId while in your private server first.", 4, "warn")
 		return
 	end
 	if S.AutoExecute then pcall(armReexec) end
