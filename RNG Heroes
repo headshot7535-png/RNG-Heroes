@@ -1,7 +1,18 @@
 --[[
   RNG Heroes — NexusLib executor script
-  Version: 1.2.0
+  Version: 1.3.0
   PlaceId: 108307565942574
+
+  AUTO EXECUTE (Anime Squadron pattern):
+    queue_on_teleport re-runs this script after teleports. Queue kept armed +
+    re-armed on OnTeleport / BindToClose. Optional autoexec reconnect loader.
+    Min arm interval gated in _G to avoid double-queue.
+
+  AUTO REJOIN PRIVATE:
+    When in a VIP/private server, JobId + PrivateServerId are saved.
+    If you land in a public server (PrivateServerId == ""), teleports back via
+    TeleportToPrivateServer (saved/pasted access code) or TeleportToPlaceInstance
+    (saved JobId). Paste invite link or raw code in Utility.
 
   Remotes / paths traced from dump (108307565942574_RNG_Heroes_*_full_dump.txt):
   ---------------------------------------------------------------------------
@@ -51,7 +62,10 @@
                  Default {20,1}. Client auto-roll wait: 0.1 / RollSpeedMul
 ]]
 
-local SCRIPT_VERSION = "1.2.0"
+local SCRIPT_VERSION = "1.3.0"
+
+-- Raw URL this script is hosted at (auto-execute / queue_on_teleport)
+local SCRIPT_URL = "https://raw.githubusercontent.com/headshot7535-png/RNG-Heroes/refs/heads/main/RNG%20Heroes"
 
 local GEN = (_G.ScriptGen or 0) + 1
 _G.ScriptGen = GEN
@@ -61,8 +75,11 @@ local RS = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
 local VIM = game:GetService("VirtualInputManager")
 local UserInputService = game:GetService("UserInputService")
+
+local g = (getgenv and getgenv()) or {}
 
 local LP = Players.LocalPlayer
 for _ = 1, 60 do
@@ -198,6 +215,15 @@ local Defaults = {
 	PowerUseDelay = 0.5, -- between SetPowerArmed attempts
 	AfkClickSec = 60,
 	Verbose = false,
+	-- Teleport persistence (Anime Squadron pattern)
+	AutoExecute = true,
+	AutoexecInstall = false,
+	ScriptUrl = SCRIPT_URL,
+	-- Private server rejoin
+	AutoRejoinPrivate = true,
+	PrivateServerCode = "", -- invite link or raw access / link code
+	PrivateJobId = "", -- last JobId while in private
+	PrivateServerIdSaved = "",
 }
 
 local S = {}
@@ -255,6 +281,30 @@ local function loadSettings()
 	S.PowerUseDelay = sanitizeNum(data.PowerUseDelay, Defaults.PowerUseDelay, 0.2, 5)
 	S.AfkClickSec = sanitizeNum(data.AfkClickSec, Defaults.AfkClickSec, 10, 300)
 	S.Verbose = sanitizeBool(data.Verbose, Defaults.Verbose)
+	-- Teleport / private server
+	S.AutoExecute = sanitizeBool(data.AutoExecute, Defaults.AutoExecute)
+	S.AutoexecInstall = sanitizeBool(data.AutoexecInstall, Defaults.AutoexecInstall)
+	if type(data.ScriptUrl) == "string" and data.ScriptUrl ~= "" then
+		S.ScriptUrl = data.ScriptUrl
+	else
+		S.ScriptUrl = Defaults.ScriptUrl
+	end
+	S.AutoRejoinPrivate = sanitizeBool(data.AutoRejoinPrivate, Defaults.AutoRejoinPrivate)
+	if type(data.PrivateServerCode) == "string" then
+		S.PrivateServerCode = data.PrivateServerCode
+	else
+		S.PrivateServerCode = Defaults.PrivateServerCode
+	end
+	if type(data.PrivateJobId) == "string" then
+		S.PrivateJobId = data.PrivateJobId
+	else
+		S.PrivateJobId = Defaults.PrivateJobId
+	end
+	if type(data.PrivateServerIdSaved) == "string" then
+		S.PrivateServerIdSaved = data.PrivateServerIdSaved
+	else
+		S.PrivateServerIdSaved = Defaults.PrivateServerIdSaved
+	end
 end
 
 local _savePending = false
@@ -276,6 +326,44 @@ local function saveSettingsDebounced()
 end
 
 loadSettings()
+
+-- getgenv overrides (Anime Squadron style) + restore re-exec / private flags from _G
+do
+	if g.RNGHeroesAutoExecute ~= nil then
+		S.AutoExecute = g.RNGHeroesAutoExecute ~= false
+	elseif _G.RNGHeroes_AutoExecute ~= nil then
+		S.AutoExecute = _G.RNGHeroes_AutoExecute == true
+	end
+	if type(g.RNGHeroesScriptURL) == "string" and g.RNGHeroesScriptURL ~= "" then
+		S.ScriptUrl = g.RNGHeroesScriptURL
+	end
+	if g.RNGHeroesAutoexecInstall == true then
+		S.AutoexecInstall = true
+	end
+	if g.RNGHeroesAutoRejoinPrivate ~= nil then
+		S.AutoRejoinPrivate = g.RNGHeroesAutoRejoinPrivate == true
+	elseif _G.RNGHeroes_AutoRejoinPrivate ~= nil then
+		S.AutoRejoinPrivate = _G.RNGHeroes_AutoRejoinPrivate == true
+	end
+	if type(_G.RNGHeroes_PrivateJobId) == "string" and _G.RNGHeroes_PrivateJobId ~= "" then
+		if S.PrivateJobId == "" then
+			S.PrivateJobId = _G.RNGHeroes_PrivateJobId
+		end
+	end
+	if type(_G.RNGHeroes_PrivateServerCode) == "string" and _G.RNGHeroes_PrivateServerCode ~= "" then
+		if S.PrivateServerCode == "" then
+			S.PrivateServerCode = _G.RNGHeroes_PrivateServerCode
+		end
+	end
+	_G.RNGHeroes_AutoExecute = S.AutoExecute == true
+	_G.RNGHeroes_AutoRejoinPrivate = S.AutoRejoinPrivate == true
+	if S.PrivateJobId ~= "" then
+		_G.RNGHeroes_PrivateJobId = S.PrivateJobId
+	end
+	if S.PrivateServerCode ~= "" then
+		_G.RNGHeroes_PrivateServerCode = S.PrivateServerCode
+	end
+end
 
 ----------------------------------------------------------------
 -- Shared modules (dump-backed; required live, not guessed)
@@ -1897,6 +1985,355 @@ local function loopAutoIndex()
 end
 
 ----------------------------------------------------------------
+-- Auto Execute (Anime Squadron pattern) + Auto Rejoin Private
+----------------------------------------------------------------
+local QUEUE_ARM_FILE = "RNGHeroes_queue_arm.json"
+local QUEUE_ARM_MIN_SEC = 1.5 -- gate queue_on_teleport in _G to avoid double-exec
+
+local LOCAL_LOAD_SNIPPET = [[
+	local function loadLocalScript()
+		local names = { "RNG_Heroes_Script.lua", "RNG Heroes", "RNG_Heroes.lua" }
+		if readfile and isfile then
+			for _, name in ipairs(names) do
+				if isfile(name) then
+					local ok, loc = pcall(readfile, name)
+					if ok and loc and #loc > 1000 then return loc end
+				end
+			end
+		end
+	end
+]]
+
+local function getQueueFn()
+	return (syn and syn.queue_on_teleport)
+		or (fluxus and fluxus.queue_on_teleport)
+		or queue_on_teleport
+		or queueonteleport
+		or (getgenv and (getgenv().queue_on_teleport or getgenv().queueonteleport))
+		or (potassium and potassium.queue_on_teleport)
+end
+
+local function shouldInstallReconnect()
+	return S.AutoExecute == true or S.AutoexecInstall == true
+end
+
+local function syncReexecFlags()
+	_G.RNGHeroes_AutoExecute = S.AutoExecute == true
+	_G.RNGHeroes_AutoRejoinPrivate = S.AutoRejoinPrivate == true
+	if type(S.PrivateJobId) == "string" and S.PrivateJobId ~= "" then
+		_G.RNGHeroes_PrivateJobId = S.PrivateJobId
+	end
+	if type(S.PrivateServerCode) == "string" and S.PrivateServerCode ~= "" then
+		_G.RNGHeroes_PrivateServerCode = S.PrivateServerCode
+	end
+end
+
+local function markQueueArmed()
+	pcall(function()
+		if writefile then
+			writefile(QUEUE_ARM_FILE, HttpService:JSONEncode({
+				ts = os.time(),
+				job = game.JobId,
+				place = game.PlaceId,
+			}))
+		end
+	end)
+end
+
+local function buildQueuePayload(url)
+	return ([[
+-- RNG Heroes teleport loader
+if _G.RNGH_TP_BOOT and (tick() - _G.RNGH_TP_BOOT) < 8 then return end
+_G.RNGH_TP_BOOT = tick()
+local _u = %q
+local function rnghGet(u)
+	local ok, s = pcall(function() return game:HttpGet(u) end)
+	if ok and s and #s > 500 then return s end
+	local req = (syn and syn.request) or request or http_request or (http and http.request)
+	if req then
+		local ok2, r = pcall(function() return req({Url=u, Method="GET"}).Body end)
+		if ok2 and r and #r > 500 then return r end
+	end
+end
+%s
+task.defer(function()
+	if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
+	task.wait(0.6)
+	local src = loadLocalScript()
+	if not src then src = rnghGet(_u) end
+	if src then pcall(function() loadstring(src)() end) end
+end)
+]]):format(url, LOCAL_LOAD_SNIPPET)
+end
+
+local function buildReconnectLoader(url)
+	local gid = tostring(game.GameId)
+	return ([[
+-- RNG Heroes reconnect loader (auto-generated)
+if tostring(game.GameId) ~= %q then return end
+if _G.RNGH_TP_BOOT and (tick() - _G.RNGH_TP_BOOT) < 8 then return end
+local _u = %q
+local function rnghGet(u)
+	local ok, s = pcall(function() return game:HttpGet(u) end)
+	if ok and s and #s > 500 then return s end
+	local req = (syn and syn.request) or request or http_request or (http and http.request)
+	if req then
+		local ok2, r = pcall(function() return req({Url=u, Method="GET"}).Body end)
+		if ok2 and r and #r > 500 then return r end
+	end
+end
+%s
+task.defer(function()
+	if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
+	task.wait(0.8)
+	if _G.RNGH_TP_BOOT and (tick() - _G.RNGH_TP_BOOT) < 8 then return end
+	if _G.RNGH_BootAt and (tick() - _G.RNGH_BootAt) < 5 then return end
+	local HS = game:GetService("HttpService")
+	if readfile and isfile and isfile("RNGHeroes_queue_arm.json") then
+		local ok, r = pcall(readfile, "RNGHeroes_queue_arm.json")
+		if ok and r and r ~= "" then
+			local ok2, d = pcall(function() return HS:JSONDecode(r) end)
+			if ok2 and d and d.job == game.JobId and os.time() - (tonumber(d.ts) or 0) < 20 then
+				return
+			end
+		end
+	end
+	_G.RNGH_TP_BOOT = tick()
+	local src = loadLocalScript()
+	if not src then src = rnghGet(_u) end
+	if src then pcall(function() loadstring(src)() end) end
+end)
+]]):format(gid, url, LOCAL_LOAD_SNIPPET)
+end
+
+local _autoexecPaths = {
+	"autoexec/RNG_Heroes.lua",
+	"autoexec/RNGHeroes.lua",
+	"../autoexec/RNG_Heroes.lua",
+	"../autoexec/RNGHeroes.lua",
+	"auto_exec/RNG_Heroes.lua",
+	"Autoexec/RNG_Heroes.lua",
+}
+
+local function installReconnectLoader()
+	if not shouldInstallReconnect() then return false end
+	local url = S.ScriptUrl
+	if type(url) ~= "string" or url == "" then return false end
+	if type(writefile) ~= "function" then return false end
+	local loader = buildReconnectLoader(url)
+	local wrote = false
+	for _, path in ipairs(_autoexecPaths) do
+		local ok = pcall(function()
+			if type(makefolder) == "function" then
+				local dir = path:match("^(.*)/")
+				if dir and type(isfolder) == "function" and not isfolder(dir) then
+					pcall(makefolder, dir)
+				end
+			end
+			writefile(path, loader)
+		end)
+		if ok then wrote = true end
+	end
+	return wrote
+end
+
+local function uninstallReconnectLoader()
+	if type(delfile) ~= "function" then return false end
+	local any = false
+	for _, path in ipairs(_autoexecPaths) do
+		pcall(function()
+			if type(isfile) == "function" and isfile(path) then
+				delfile(path)
+				any = true
+			end
+		end)
+	end
+	return any
+end
+
+local function armReexec()
+	if not S.AutoExecute then return false end
+	syncReexecFlags()
+	local url = S.ScriptUrl
+	if type(url) ~= "string" or url == "" then return false end
+	local q = getQueueFn()
+	if not q then
+		if not _G.RNGHeroes_QueueWarned then
+			_G.RNGHeroes_QueueWarned = true
+			warn("[RNG Heroes] queue_on_teleport missing — enable reconnect loader or Utility > Re-arm")
+		end
+		return false
+	end
+	local now = tick()
+	local last = tonumber(_G.RNGHeroes_LastQueueAt) or 0
+	if (now - last) < QUEUE_ARM_MIN_SEC then
+		return true
+	end
+	_G.RNGHeroes_LastQueueAt = now
+	markQueueArmed()
+	pcall(q, buildQueuePayload(url))
+	return true
+end
+
+-- Anime Squadron: re-arm on any OnTeleport (not gated to RequestedByServer)
+addConn(LP.OnTeleport:Connect(function(_)
+	if S.AutoExecute then
+		pcall(armReexec)
+	end
+end))
+
+pcall(function()
+	game:BindToClose(function()
+		if S.AutoExecute then pcall(armReexec) end
+		if shouldInstallReconnect() then pcall(installReconnectLoader) end
+	end)
+end)
+
+-- Private server helpers (TeleportToPrivateServer / TeleportToPlaceInstance)
+local function isInPrivateServer()
+	local psid = tostring(game.PrivateServerId or "")
+	return psid ~= ""
+end
+
+local function parsePrivateServerCode(raw)
+	if type(raw) ~= "string" then return "" end
+	raw = raw:gsub("^%s+", ""):gsub("%s+$", "")
+	if raw == "" then return "" end
+	local link = raw:match("[?&]privateServerLinkCode=([%w%-%_]+)")
+	if link then return link end
+	local share = raw:match("[?&]code=([%w%-%_]+)")
+	if share and (raw:find("ServerFollow", 1, true) or raw:find("share", 1, true)) then
+		return share
+	end
+	if raw:find("https?://", 1) then
+		return ""
+	end
+	return raw
+end
+
+local function rememberPrivateServerContext(forceSave)
+	if not isInPrivateServer() then return false end
+	local job = tostring(game.JobId or "")
+	local psid = tostring(game.PrivateServerId or "")
+	local changed = false
+	if job ~= "" and job ~= S.PrivateJobId then
+		S.PrivateJobId = job
+		changed = true
+	end
+	if psid ~= "" and psid ~= S.PrivateServerIdSaved then
+		S.PrivateServerIdSaved = psid
+		changed = true
+	end
+	syncReexecFlags()
+	if changed or forceSave then
+		saveSettingsDebounced()
+	end
+	return true
+end
+
+local _privateRejoinAt = 0
+local function tryRejoinPrivateServer()
+	if isInPrivateServer() then
+		return false, "already private"
+	end
+	local now = os.clock()
+	if (now - _privateRejoinAt) < 8 then
+		return false, "cooldown"
+	end
+	local code = parsePrivateServerCode(S.PrivateServerCode)
+	if code == "" and type(_G.RNGHeroes_PrivateServerCode) == "string" then
+		code = parsePrivateServerCode(_G.RNGHeroes_PrivateServerCode)
+	end
+	local job = S.PrivateJobId
+	if (not job or job == "") and type(_G.RNGHeroes_PrivateJobId) == "string" then
+		job = _G.RNGHeroes_PrivateJobId
+	end
+	job = tostring(job or "")
+	local placeId = game.PlaceId
+
+	if code ~= "" then
+		_privateRejoinAt = now
+		local ok, err = pcall(function()
+			TeleportService:TeleportToPrivateServer(placeId, code, { LP })
+		end)
+		if ok then
+			return true, "TeleportToPrivateServer"
+		end
+		dbg("TeleportToPrivateServer failed", err)
+	end
+
+	if job ~= "" then
+		_privateRejoinAt = now
+		local ok, err = pcall(function()
+			TeleportService:TeleportToPlaceInstance(placeId, job, LP)
+		end)
+		if ok then
+			return true, "TeleportToPlaceInstance"
+		end
+		dbg("TeleportToPlaceInstance failed", err)
+		return false, err or "TeleportToPlaceInstance failed"
+	end
+
+	return false, "need PrivateServerCode or PrivateJobId"
+end
+
+local function setupAutoExecuteAndPrivateRejoin()
+	syncReexecFlags()
+	pcall(armReexec)
+	if shouldInstallReconnect() then
+		pcall(installReconnectLoader)
+	end
+	addThread(task.spawn(function()
+		local lastInstall = 0
+		while alive() do
+			task.wait(3)
+			if S.AutoExecute then
+				pcall(armReexec)
+			end
+			if shouldInstallReconnect() and (tick() - lastInstall) > 60 then
+				lastInstall = tick()
+				pcall(installReconnectLoader)
+			end
+		end
+	end))
+	addThread(task.spawn(function()
+		rememberPrivateServerContext(true)
+		while alive() do
+			if isInPrivateServer() then
+				rememberPrivateServerContext(false)
+				task.wait(2)
+			elseif S.AutoRejoinPrivate then
+				local hasCode = parsePrivateServerCode(S.PrivateServerCode) ~= ""
+					or (type(_G.RNGHeroes_PrivateServerCode) == "string" and parsePrivateServerCode(_G.RNGHeroes_PrivateServerCode) ~= "")
+				local hasJob = (type(S.PrivateJobId) == "string" and S.PrivateJobId ~= "")
+					or (type(_G.RNGHeroes_PrivateJobId) == "string" and _G.RNGHeroes_PrivateJobId ~= "")
+				if hasCode or hasJob then
+					status("Public server detected — rejoining private…")
+					local ok, how = tryRejoinPrivateServer()
+					if ok then
+						status("Rejoin private via " .. tostring(how))
+						notify("Private Server", "Rejoining via " .. tostring(how), 4, "info")
+						if S.AutoExecute then pcall(armReexec) end
+						task.wait(12)
+					else
+						if how ~= "cooldown" then
+							status("Private rejoin: " .. tostring(how))
+							dbg("private rejoin", how)
+						end
+						task.wait(4)
+					end
+				else
+					status("Public server — set Private Server Code in Utility")
+					task.wait(5)
+				end
+			else
+				task.wait(2)
+			end
+		end
+	end))
+end
+
+----------------------------------------------------------------
 -- NexusLib load
 ----------------------------------------------------------------
 local function loadNexus()
@@ -2136,12 +2573,128 @@ TabUtil:Toggle("Verbose prints", "Extra debug output to console", S.Verbose, fun
 	saveSettingsDebounced()
 end)
 TabUtil:Button("🔄", "Refresh Status", "Show gold / level / zone", Color3.fromRGB(129, 140, 248), function()
-	local g = getGold()
+	local gld = getGold()
 	local lv = getLevel()
 	local zone = tostring(LP:GetAttribute("CurrentZone") or "?")
-	local msg = string.format("Gold=%s | Lv=%s | Zone=%s", tostring(g), tostring(lv), zone)
+	local srv = isInPrivateServer() and "private" or "public"
+	local msg = string.format("Gold=%s | Lv=%s | Zone=%s | Server=%s", tostring(gld), tostring(lv), zone, srv)
 	status(msg)
 	notify("Status", msg, 4, "info")
+end)
+
+TabUtil:Section("Teleport persistence")
+TabUtil:Toggle(
+	"Auto Execute (on teleport)",
+	"Re-run after teleports via queue_on_teleport + optional reconnect loader",
+	S.AutoExecute,
+	function(on)
+		S.AutoExecute = on == true
+		syncReexecFlags()
+		saveSettingsDebounced()
+		if on then
+			armReexec()
+			local ok = installReconnectLoader()
+			notify(
+				"Auto Execute",
+				ok and "Armed queue + reconnect loader installed." or "Queue armed (reconnect file install failed).",
+				3,
+				ok and "success" or "info"
+			)
+		elseif not S.AutoexecInstall then
+			uninstallReconnectLoader()
+		end
+	end
+)
+TabUtil:Label(
+	(getQueueFn() ~= nil)
+			and "Teleport re-exec: supported ✓ (queue kept armed + OnTeleport)"
+		or "Teleport re-exec: NOT supported (queue_on_teleport missing) ✗"
+)
+TabUtil:Toggle(
+	"Auto-exec on rejoin (autoexec file)",
+	"Keep reconnect loader even if teleport Auto Execute is off",
+	S.AutoexecInstall,
+	function(on)
+		S.AutoexecInstall = on == true
+		saveSettingsDebounced()
+		if on then
+			local ok = installReconnectLoader()
+			notify(
+				"Auto-exec",
+				ok and "Reconnect loader installed." or "Install failed (no writefile).",
+				3,
+				ok and "success" or "error"
+			)
+		elseif not S.AutoExecute then
+			uninstallReconnectLoader()
+			notify("Auto-exec", "Removed reconnect loader.", 3, "info")
+		end
+	end
+)
+TabUtil:Input(
+	"Script URL",
+	"Raw URL of this script (for queue_on_teleport)",
+	"https://...",
+	S.ScriptUrl,
+	function(txt)
+		S.ScriptUrl = (type(txt) == "string" and txt ~= "") and txt or SCRIPT_URL
+		saveSettingsDebounced()
+	end
+)
+TabUtil:Button("🔁", "Re-arm teleport persist", "queue_on_teleport + reconnect loader", Color3.fromRGB(129, 140, 248), function()
+	local q = armReexec()
+	local f = installReconnectLoader()
+	notify(
+		"Persist",
+		(q and "Queue armed. " or "Queue failed. ") .. (f and "Reconnect loader OK." or "Reconnect loader failed."),
+		3,
+		(q or f) and "success" or "error"
+	)
+end)
+
+TabUtil:Section("Private server")
+TabUtil:Toggle(
+	"Auto Rejoin Private Server",
+	"If you land in a public server, teleport back using saved code / JobId",
+	S.AutoRejoinPrivate,
+	function(on)
+		S.AutoRejoinPrivate = on == true
+		syncReexecFlags()
+		saveSettingsDebounced()
+		status(on and "Auto Rejoin Private ON" or "Auto Rejoin Private OFF")
+	end
+)
+TabUtil:Input(
+	"Private Server Code",
+	"VIP invite link or raw access/link code (saved to settings + _G)",
+	"paste link or code…",
+	S.PrivateServerCode,
+	function(txt)
+		S.PrivateServerCode = type(txt) == "string" and txt or ""
+		syncReexecFlags()
+		saveSettingsDebounced()
+	end
+)
+TabUtil:Label(
+	isInPrivateServer()
+			and ("In private ✓ JobId saved when present")
+		or ("Public — will rejoin if code/JobId saved")
+)
+TabUtil:Button("📌", "Save current private JobId", "Capture JobId/PrivateServerId from this server", Color3.fromRGB(74, 222, 128), function()
+	if rememberPrivateServerContext(true) then
+		notify("Private Server", "Saved JobId=" .. tostring(S.PrivateJobId):sub(1, 12) .. "…", 3, "success")
+	else
+		notify("Private Server", "Not in a private server (PrivateServerId empty).", 3, "warn")
+	end
+end)
+TabUtil:Button("🚪", "Rejoin Private Now", "Force TeleportToPrivateServer / TeleportToPlaceInstance", Color3.fromRGB(251, 191, 36), function()
+	if isInPrivateServer() then
+		notify("Private Server", "Already in a private server.", 3, "info")
+		return
+	end
+	if S.AutoExecute then pcall(armReexec) end
+	local ok, how = tryRejoinPrivateServer()
+	notify("Private Server", ok and ("Teleporting via " .. tostring(how)) or ("Failed: " .. tostring(how)), 4, ok and "success" or "error")
 end)
 
 ----------------------------------------------------------------
@@ -2149,7 +2702,9 @@ end)
 ----------------------------------------------------------------
 task.defer(function()
 	if not alive() then return end
+	_G.RNGH_BootAt = tick()
 	setupPowerDeltaListener()
+	setupAutoExecuteAndPrivateRejoin()
 	loopAutoRoll()
 	loopAutoUseMax()
 	loopAutoClickAttack()
