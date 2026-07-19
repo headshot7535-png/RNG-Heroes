@@ -1,6 +1,6 @@
 --[[
   RNG Heroes — NexusLib executor script
-  Version: 1.3.2
+  Version: 1.3.3
   PlaceId: 108307565942574
 
   AUTO EXECUTE (Anime Squadron pattern):
@@ -11,9 +11,10 @@
   AUTO REJOIN PRIVATE (client-safe):
     Never read PrivateServerId / PrivateServerOwnerId (server-only).
     Never call TeleportToPrivateServer (server-only).
-    Save game.JobId via Utility button while in your private server.
-    If Auto Rejoin is on and current JobId ≠ saved JobId, rejoin via
-    TeleportToPlaceInstance(placeId, savedJobId). VIP code field is docs-only.
+    Paste roblox.com/share?code=…&type=Server (or raw code) into the share field.
+    Resolve via apis.roblox.com/sharelinks/v1/resolve-link → placeId/linkCode/jobId,
+    then TeleportToPlaceInstance and/or deep-link join. Saved JobId is fallback.
+    Wrong-server detect uses saved JobId when set (Save JobId while in your PS).
 
   Remotes / paths traced from dump (108307565942574_RNG_Heroes_*_full_dump.txt):
   ---------------------------------------------------------------------------
@@ -63,7 +64,7 @@
                  Default {20,1}. Client auto-roll wait: 0.1 / RollSpeedMul
 ]]
 
-local SCRIPT_VERSION = "1.3.2"
+local SCRIPT_VERSION = "1.3.3"
 
 -- Raw URL this script is hosted at (auto-execute / queue_on_teleport)
 local SCRIPT_URL = "https://raw.githubusercontent.com/headshot7535-png/RNG-Heroes/refs/heads/main/RNG%20Heroes"
@@ -222,10 +223,10 @@ local Defaults = {
 	AutoExecute = true,
 	AutoexecInstall = false,
 	ScriptUrl = SCRIPT_URL,
-	-- Private server rejoin (JobId only — client-safe)
+	-- Private server rejoin (share link primary, JobId fallback — client-safe)
 	AutoRejoinPrivate = true,
-	PrivateServerCode = "", -- invite link / code (docs only; rejoin uses JobId)
-	PrivateJobId = "", -- JobId saved while in your private server
+	PrivateServerCode = "", -- share URL or raw code (roblox.com/share?code=…&type=Server)
+	PrivateJobId = "", -- JobId saved while in your private server (fallback + wrong-server detect)
 	PrivateServerIdSaved = "", -- legacy (unused; never read game.PrivateServerId)
 }
 
@@ -2320,7 +2321,7 @@ pcall(function()
 	end)
 end)
 
--- Private server helpers (client-safe: JobId + TeleportToPlaceInstance only)
+-- Private server helpers (client-safe: share link resolve + JobId fallback)
 -- Never read game.PrivateServerId / PrivateServerOwnerId (server-only warnings).
 -- Never call TeleportToPrivateServer (server-only).
 local PRIVATE_REJOIN_CD = 20 -- seconds between rejoin attempts (hard throttle)
@@ -2335,6 +2336,14 @@ local function getSavedPrivateJobId()
 		job = _G.RNGHeroes_PrivateJobId
 	end
 	return tostring(job or "")
+end
+
+local function getSavedPrivateServerCode()
+	local code = S.PrivateServerCode
+	if (not code or code == "") and type(_G.RNGHeroes_PrivateServerCode) == "string" then
+		code = _G.RNGHeroes_PrivateServerCode
+	end
+	return tostring(code or "")
 end
 
 local function isOnSavedPrivateJob()
@@ -2355,29 +2364,455 @@ local function saveCurrentJobId(forceSave)
 	return true
 end
 
+-- Parse share URL, old VIP link, or raw 32-hex share code / linkCode
+local function parsePrivateServerInput(raw)
+	local s = tostring(raw or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if s == "" then
+		return nil
+	end
+	local out = { raw = s, shareCode = nil, linkCode = nil, placeId = nil, linkType = "Server" }
+
+	local share = s:match("[?&]code=([%w%-_]+)")
+	local typ = s:match("[?&]type=([%w]+)")
+	if share then
+		out.shareCode = share
+		if typ and typ ~= "" then
+			out.linkType = typ
+		end
+	end
+
+	local oldLink = s:match("[?&]privateServerLinkCode=([%w%-_]+)")
+		or s:match("[?&]linkCode=([%w%-_]+)")
+	if oldLink then
+		out.linkCode = oldLink
+	end
+
+	local pid = s:match("roblox%.com/games/(%d+)") or s:match("[?&]placeId=(%d+)") or s:match("[?&]placeid=(%d+)")
+	if pid then
+		out.placeId = tonumber(pid)
+	end
+
+	-- Raw share / VIP code (no URL)
+	if not out.shareCode and not out.linkCode then
+		local hex = s:match("^([0-9a-fA-F]+)$")
+		if hex and #hex >= 16 and #hex <= 64 then
+			-- New share codes are 32 hex; treat as share code
+			if #hex == 32 or s:lower():find("share", 1, true) then
+				out.shareCode = hex
+			else
+				out.linkCode = hex
+			end
+		elseif s:match("^[%w%-_]+$") and #s >= 16 and #s <= 128 then
+			out.shareCode = s
+		end
+	end
+
+	if not out.shareCode and not out.linkCode then
+		return nil
+	end
+	return out
+end
+
+local function httpRequest(opts)
+	local req = (syn and syn.request) or request or http_request or (http and http.request)
+	if not req then
+		return nil, "no request function"
+	end
+	local ok, res = pcall(req, opts)
+	if not ok then
+		return nil, tostring(res)
+	end
+	return res, nil
+end
+
+local function headerGet(headers, key)
+	if type(headers) ~= "table" then return nil end
+	local want = string.lower(key)
+	for k, v in pairs(headers) do
+		if type(k) == "string" and string.lower(k) == want then
+			return v
+		end
+	end
+	return nil
+end
+
+local function getRobloxCsrf()
+	local res = httpRequest({
+		Url = "https://auth.roblox.com/v2/logout",
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+	})
+	if not res then return nil end
+	return headerGet(res.Headers, "x-csrf-token") or headerGet(res.Headers, "X-CSRF-TOKEN")
+end
+
+local function digField(t, names)
+	if type(t) ~= "table" then return nil end
+	for _, n in ipairs(names) do
+		local v = t[n]
+		if v ~= nil and v ~= "" then
+			return v
+		end
+	end
+	for _, child in pairs(t) do
+		if type(child) == "table" then
+			local v = digField(child, names)
+			if v ~= nil then return v end
+		end
+	end
+	return nil
+end
+
+local function resolveShareLink(shareCode, linkType)
+	linkType = linkType or "Server"
+	local csrf = getRobloxCsrf()
+	local body = HttpService:JSONEncode({
+		linkId = tostring(shareCode),
+		linkType = tostring(linkType),
+	})
+	local headers = {
+		["Content-Type"] = "application/json",
+		["Accept"] = "application/json",
+	}
+	if csrf then
+		headers["X-CSRF-TOKEN"] = csrf
+	end
+	local res, err = httpRequest({
+		Url = "https://apis.roblox.com/sharelinks/v1/resolve-link",
+		Method = "POST",
+		Headers = headers,
+		Body = body,
+	})
+	if not res then
+		return nil, err or "resolve request failed"
+	end
+	-- Retry once on CSRF reject
+	local status = tonumber(res.StatusCode) or 0
+	if status == 403 then
+		local again = headerGet(res.Headers, "x-csrf-token") or headerGet(res.Headers, "X-CSRF-TOKEN")
+		if again then
+			headers["X-CSRF-TOKEN"] = again
+			res, err = httpRequest({
+				Url = "https://apis.roblox.com/sharelinks/v1/resolve-link",
+				Method = "POST",
+				Headers = headers,
+				Body = body,
+			})
+			if not res then
+				return nil, err or "resolve retry failed"
+			end
+			status = tonumber(res.StatusCode) or 0
+		end
+	end
+	local rawBody = res.Body
+	if type(rawBody) ~= "string" or rawBody == "" then
+		return nil, "empty resolve body (HTTP " .. tostring(status) .. ")"
+	end
+	local okDecode, data = pcall(function()
+		return HttpService:JSONDecode(rawBody)
+	end)
+	if not okDecode or type(data) ~= "table" then
+		return nil, "resolve JSON failed"
+	end
+	if data.errors or data.Error then
+		local msg = data.Error
+		if type(data.errors) == "table" and data.errors[1] then
+			msg = data.errors[1].message or msg
+		end
+		return nil, tostring(msg or "resolve API error")
+	end
+
+	local placeId = tonumber(digField(data, { "placeId", "PlaceId", "placeID" }))
+	local linkCode = digField(data, { "linkCode", "privateServerLinkCode", "LinkCode" })
+	local instanceId = digField(data, { "instanceId", "jobId", "gameInstanceId", "JobId" })
+	local universeId = tonumber(digField(data, { "universeId", "UniverseId" }))
+
+	if type(linkCode) == "string" then
+		linkCode = linkCode
+	else
+		linkCode = nil
+	end
+	if type(instanceId) == "string" and instanceId ~= "" then
+		instanceId = instanceId
+	else
+		instanceId = nil
+	end
+
+	if not placeId and not linkCode and not instanceId then
+		return nil, "resolve returned no placeId/linkCode/jobId"
+	end
+	return {
+		placeId = placeId,
+		linkCode = linkCode and tostring(linkCode) or nil,
+		instanceId = instanceId,
+		universeId = universeId,
+		raw = data,
+	}, nil
+end
+
+local function teleportToJob(placeId, jobId)
+	placeId = tonumber(placeId) or game.PlaceId
+	jobId = tostring(jobId or "")
+	if jobId == "" then
+		return false, "empty jobId"
+	end
+	local ok, err = pcall(function()
+		TeleportService:TeleportToPlaceInstance(placeId, jobId, LP)
+	end)
+	if ok then
+		return true, "TeleportToPlaceInstance"
+	end
+	return false, tostring(err or "TeleportToPlaceInstance failed")
+end
+
+-- Ask gamejoin for the VIP instance JobId (client/executor HTTP; cookies via request)
+local function joinPrivateViaGameJoin(placeId, linkCode)
+	placeId = tonumber(placeId) or game.PlaceId
+	linkCode = tostring(linkCode or "")
+	if linkCode == "" then
+		return nil, "no linkCode"
+	end
+	local csrf = getRobloxCsrf()
+	local payload = HttpService:JSONEncode({
+		placeId = placeId,
+		linkCode = linkCode,
+	})
+	local headers = {
+		["Content-Type"] = "application/json",
+		["Accept"] = "application/json",
+	}
+	if csrf then
+		headers["X-CSRF-TOKEN"] = csrf
+	end
+	local res, err = httpRequest({
+		Url = "https://gamejoin.roblox.com/v1/join-private-game",
+		Method = "POST",
+		Headers = headers,
+		Body = payload,
+	})
+	if not res then
+		return nil, err or "gamejoin failed"
+	end
+	local status = tonumber(res.StatusCode) or 0
+	if status == 403 then
+		local again = headerGet(res.Headers, "x-csrf-token") or headerGet(res.Headers, "X-CSRF-TOKEN")
+		if again then
+			headers["X-CSRF-TOKEN"] = again
+			res, err = httpRequest({
+				Url = "https://gamejoin.roblox.com/v1/join-private-game",
+				Method = "POST",
+				Headers = headers,
+				Body = payload,
+			})
+			if not res then
+				return nil, err or "gamejoin retry failed"
+			end
+		end
+	end
+	local rawBody = res.Body
+	if type(rawBody) ~= "string" or rawBody == "" then
+		return nil, "empty gamejoin body"
+	end
+	local okDecode, data = pcall(function()
+		return HttpService:JSONDecode(rawBody)
+	end)
+	if not okDecode or type(data) ~= "table" then
+		return nil, "gamejoin JSON failed"
+	end
+	local jobId = digField(data, { "jobId", "JobId", "gameInstanceId", "instanceId" })
+	if type(jobId) == "string" and jobId ~= "" then
+		return tostring(jobId), nil
+	end
+	-- Sometimes nested under joinScript / data
+	local js = data.joinScript or data.JoinScript
+	if type(js) == "string" then
+		local fromJs = js:match('"jobId"%s*:%s*"([^"]+)"') or js:match("jobId%s*=%s*'([^']+)'")
+		if fromJs and fromJs ~= "" then
+			return fromJs, nil
+		end
+	end
+	return nil, "gamejoin returned no jobId (status=" .. tostring(data.status or data.Status or "?") .. ")"
+end
+
+local function openDeepLink(url)
+	url = tostring(url or "")
+	if url == "" then return false end
+	local opened = false
+	if typeof(open_url) == "function" then
+		opened = pcall(open_url, url)
+	end
+	if not opened and syn and type(syn.open_url) == "function" then
+		opened = pcall(syn.open_url, url)
+	end
+	if not opened then
+		local ok = pcall(function()
+			local gs = game:GetService("GuiService")
+			if gs and gs.OpenBrowserWindow then
+				gs:OpenBrowserWindow(url)
+			else
+				error("no OpenBrowserWindow")
+			end
+		end)
+		opened = ok
+	end
+	if not opened then
+		-- Last resort: protocol via request (some executors route roblox://)
+		local res = httpRequest({ Url = url, Method = "GET" })
+		opened = res ~= nil
+	end
+	return opened
+end
+
+local function tryJoinViaShareParsed(parsed)
+	if not parsed then
+		return false, "invalid share link/code"
+	end
+
+	local placeId = parsed.placeId or game.PlaceId
+	local linkCode = parsed.linkCode
+	local instanceId = nil
+
+	if parsed.shareCode then
+		status("Resolving share link…")
+		local resolved, err = resolveShareLink(parsed.shareCode, parsed.linkType or "Server")
+		if not resolved then
+			-- Deep-link fallback without resolve (client leaves current session)
+			local deeplink = ("roblox://navigation/share_links?code=%s&type=%s"):format(
+				tostring(parsed.shareCode),
+				tostring(parsed.linkType or "Server")
+			)
+			if openDeepLink(deeplink) then
+				return true, "deep-link share_links"
+			end
+			return false, err or "share resolve failed"
+		end
+		placeId = resolved.placeId or placeId
+		linkCode = resolved.linkCode or linkCode
+		instanceId = resolved.instanceId
+	end
+
+	-- Prefer JobId/instance from resolve
+	if instanceId and instanceId ~= "" then
+		if instanceId == currentJobId() then
+			-- Already on that instance — remember JobId for auto detect
+			if getSavedPrivateJobId() == "" then
+				saveCurrentJobId(true)
+			end
+			return false, "already on share instance"
+		end
+		local ok, how = teleportToJob(placeId, instanceId)
+		if ok then
+			return true, how .. " (share instanceId)"
+		end
+	end
+
+	-- VIP linkCode → gamejoin → TeleportToPlaceInstance
+	if linkCode and linkCode ~= "" then
+		status("Joining VIP via linkCode…")
+		local jobId, gjErr = joinPrivateViaGameJoin(placeId, linkCode)
+		if jobId then
+			if jobId == currentJobId() then
+				if getSavedPrivateJobId() == "" then
+					saveCurrentJobId(true)
+				end
+				return false, "already on VIP JobId"
+			end
+			local ok, how = teleportToJob(placeId, jobId)
+			if ok then
+				return true, how .. " (share→gamejoin)"
+			end
+			dbg("teleport after gamejoin failed", how)
+		else
+			dbg("gamejoin", gjErr)
+		end
+		-- Protocol deep link with placeId + linkCode
+		local startLink = ("roblox://experiences/start?placeId=%s&linkCode=%s"):format(
+			tostring(placeId),
+			tostring(linkCode)
+		)
+		if openDeepLink(startLink) then
+			return true, "deep-link placeId+linkCode"
+		end
+		local webStart = ("https://www.roblox.com/games/start?placeId=%s&linkCode=%s"):format(
+			tostring(placeId),
+			tostring(linkCode)
+		)
+		if openDeepLink(webStart) then
+			return true, "browser games/start linkCode"
+		end
+		return false, gjErr or "linkCode join failed"
+	end
+
+	-- Share code only — protocol navigation (Roblox resolves server-side)
+	if parsed.shareCode then
+		local deeplink = ("roblox://navigation/share_links?code=%s&type=%s"):format(
+			tostring(parsed.shareCode),
+			tostring(parsed.linkType or "Server")
+		)
+		if openDeepLink(deeplink) then
+			return true, "deep-link share_links"
+		end
+	end
+
+	return false, "could not join via share link"
+end
+
 local _privateRejoinAt = 0
 local function tryRejoinPrivateServer()
-	local saved = getSavedPrivateJobId()
-	if saved == "" then
-		return false, "save JobId while in your private server"
-	end
-	if currentJobId() == saved then
+	if isOnSavedPrivateJob() then
 		return false, "already on saved JobId"
 	end
 	local now = os.clock()
 	if (now - _privateRejoinAt) < PRIVATE_REJOIN_CD then
 		return false, "cooldown"
 	end
-	_privateRejoinAt = now
-	local placeId = game.PlaceId
-	local ok, err = pcall(function()
-		TeleportService:TeleportToPlaceInstance(placeId, saved, LP)
-	end)
-	if ok then
-		return true, "TeleportToPlaceInstance"
+
+	local codeRaw = getSavedPrivateServerCode()
+	local parsed = parsePrivateServerInput(codeRaw)
+	local savedJob = getSavedPrivateJobId()
+
+	if not parsed and savedJob == "" then
+		return false, "paste share link/code or save JobId"
 	end
-	dbg("TeleportToPlaceInstance failed", err)
-	return false, tostring(err or "TeleportToPlaceInstance failed")
+
+	_privateRejoinAt = now
+
+	-- Primary: share URL / code
+	if parsed then
+		local ok, how = tryJoinViaShareParsed(parsed)
+		if ok then
+			return true, how
+		end
+		if how == "already on share instance" or how == "already on VIP JobId" then
+			return false, how
+		end
+		dbg("share join failed, trying JobId fallback", how)
+		-- fall through to JobId if share path failed
+	end
+
+	-- Secondary: saved JobId → TeleportToPlaceInstance
+	if savedJob ~= "" and savedJob ~= currentJobId() then
+		local ok, how = teleportToJob(game.PlaceId, savedJob)
+		if ok then
+			return true, how .. " (saved JobId)"
+		end
+		return false, how
+	end
+
+	if parsed then
+		return false, "share join failed (no JobId fallback)"
+	end
+	return false, "no share code or JobId"
+end
+
+local function needsPrivateRejoin()
+	local saved = getSavedPrivateJobId()
+	local code = getSavedPrivateServerCode()
+	if saved ~= "" then
+		return not isOnSavedPrivateJob()
+	end
+	-- Share-only: cannot detect wrong server without JobId — prompt save
+	return false, (code ~= "")
 end
 
 local function setupAutoExecuteAndPrivateRejoin()
@@ -2405,24 +2840,30 @@ local function setupAutoExecuteAndPrivateRejoin()
 				task.wait(2)
 			else
 				local saved = getSavedPrivateJobId()
-				if saved == "" then
-					status("Private rejoin — save JobId while in your private server")
+				local code = getSavedPrivateServerCode()
+				local wrong = needsPrivateRejoin()
+				if saved == "" and code == "" then
+					status("Private rejoin — paste share link or save JobId")
+					task.wait(5)
+				elseif saved == "" and code ~= "" then
+					status("Share link saved — Save JobId in PS for auto wrong-server detect")
 					task.wait(5)
 				elseif isOnSavedPrivateJob() then
 					task.wait(3)
-				else
-					status("Wrong server — rejoining saved JobId…")
+				elseif wrong then
+					status("Wrong server — rejoining via share link / JobId…")
 					local ok, how = tryRejoinPrivateServer()
 					if ok then
 						status("Rejoin private via " .. tostring(how))
 						notify("Private Server", "Rejoining via " .. tostring(how), 4, "info")
 						if S.AutoExecute then pcall(armReexec) end
-					elseif how ~= "cooldown" then
+					elseif how ~= "cooldown" and how ~= "already on share instance" and how ~= "already on VIP JobId" then
 						status("Private rejoin: " .. tostring(how))
 						dbg("private rejoin", how)
 					end
-					-- Hard throttle: never retry every second even on failure
 					task.wait(PRIVATE_REJOIN_CD)
+				else
+					task.wait(3)
 				end
 			end
 		end
@@ -2702,8 +3143,15 @@ TabUtil:Button("🔄", "Refresh Status", "Show gold / level / zone", Color3.from
 	local lv = getLevel()
 	local zone = tostring(LP:GetAttribute("CurrentZone") or "?")
 	local saved = getSavedPrivateJobId()
-	local srv = (saved == "") and "JobId unset"
-		or (isOnSavedPrivateJob() and "on saved JobId" or "wrong JobId")
+	local code = getSavedPrivateServerCode()
+	local srv
+	if saved ~= "" then
+		srv = isOnSavedPrivateJob() and "on saved JobId" or "wrong JobId"
+	elseif code ~= "" then
+		srv = "share link set"
+	else
+		srv = "no share/JobId"
+	end
 	local msg = string.format("Gold=%s | Lv=%s | Zone=%s | Server=%s", tostring(gld), tostring(lv), zone, srv)
 	status(msg)
 	notify("Status", msg, 4, "info")
@@ -2782,7 +3230,7 @@ end)
 TabUtil:Section("Private server")
 TabUtil:Toggle(
 	"Auto Rejoin Private Server",
-	"If current JobId ≠ saved JobId, TeleportToPlaceInstance back (client-safe)",
+	"Wrong JobId → rejoin via share link first, then saved JobId (client-safe)",
 	S.AutoRejoinPrivate,
 	function(on)
 		S.AutoRejoinPrivate = on == true
@@ -2792,22 +3240,44 @@ TabUtil:Toggle(
 	end
 )
 TabUtil:Input(
-	"Private Server Code",
-	"Docs only — VIP invite/code (rejoin uses saved JobId, not TeleportToPrivateServer)",
-	"paste link or code…",
+	"Private Server Code / link",
+	"Paste roblox.com/share?code=…&type=Server (or raw code). Persists; used for rejoin.",
+	"paste share link or code…",
 	S.PrivateServerCode,
 	function(txt)
 		S.PrivateServerCode = type(txt) == "string" and txt or ""
 		syncReexecFlags()
 		saveSettingsDebounced()
+		local parsed = parsePrivateServerInput(S.PrivateServerCode)
+		if S.PrivateServerCode ~= "" and not parsed then
+			status("Share link/code not recognized — check paste")
+		elseif parsed and parsed.shareCode then
+			status("Share code saved (" .. tostring(parsed.shareCode):sub(1, 8) .. "…)")
+		elseif parsed and parsed.linkCode then
+			status("VIP linkCode saved")
+		end
 	end
 )
 TabUtil:Label(
-	(getSavedPrivateJobId() == "")
-			and "No JobId saved — click Save while in your private server"
-		or (isOnSavedPrivateJob()
-			and ("On saved JobId ✓ " .. tostring(S.PrivateJobId):sub(1, 12) .. "…")
-			or ("Wrong JobId — will rejoin " .. tostring(S.PrivateJobId):sub(1, 12) .. "…"))
+	(function()
+		local saved = getSavedPrivateJobId()
+		local code = getSavedPrivateServerCode()
+		local bits = {}
+		if code ~= "" then
+			local p = parsePrivateServerInput(code)
+			table.insert(bits, p and p.shareCode and ("share✓ " .. tostring(p.shareCode):sub(1, 8) .. "…") or "share set")
+		else
+			table.insert(bits, "no share link")
+		end
+		if saved == "" then
+			table.insert(bits, "JobId unset — Save while in PS")
+		elseif isOnSavedPrivateJob() then
+			table.insert(bits, "on JobId ✓ " .. tostring(S.PrivateJobId):sub(1, 12) .. "…")
+		else
+			table.insert(bits, "wrong JobId — will rejoin")
+		end
+		return table.concat(bits, " | ")
+	end)()
 )
 TabUtil:Button("📌", "Save current JobId", "Save game.JobId from this server (use while in your PS)", Color3.fromRGB(74, 222, 128), function()
 	if saveCurrentJobId(true) then
@@ -2817,13 +3287,15 @@ TabUtil:Button("📌", "Save current JobId", "Save game.JobId from this server (
 		notify("Private Server", "JobId empty — try again in a live server.", 3, "warn")
 	end
 end)
-TabUtil:Button("🚪", "Rejoin Private Now", "TeleportToPlaceInstance to saved JobId (throttled)", Color3.fromRGB(251, 191, 36), function()
+TabUtil:Button("🚪", "Rejoin Private Now", "Share link resolve → TeleportToPlaceInstance / deep-link (JobId fallback)", Color3.fromRGB(251, 191, 36), function()
 	if isOnSavedPrivateJob() then
 		notify("Private Server", "Already on saved JobId.", 3, "info")
 		return
 	end
-	if getSavedPrivateJobId() == "" then
-		notify("Private Server", "Save JobId while in your private server first.", 4, "warn")
+	local code = getSavedPrivateServerCode()
+	local job = getSavedPrivateJobId()
+	if code == "" and job == "" then
+		notify("Private Server", "Paste a share link/code or save JobId first.", 4, "warn")
 		return
 	end
 	if S.AutoExecute then pcall(armReexec) end
