@@ -1,12 +1,14 @@
 --[[
   RNG Heroes — NexusLib executor script
-  Version: 1.3.3
+  Version: 1.3.4
   PlaceId: 108307565942574
 
   AUTO EXECUTE (Anime Squadron pattern):
     queue_on_teleport re-runs this script after teleports. Queue kept armed +
     re-armed on OnTeleport / BindToClose. Optional autoexec reconnect loader.
     Min arm interval gated in _G to avoid double-queue.
+    Boot gate _G.RNGHeroes_TP_BOOT (compat: RNGH_TP_BOOT) — set immediately so
+    multiple autoexec copies cannot race and load twice.
 
   AUTO REJOIN PRIVATE (client-safe):
     Never read PrivateServerId / PrivateServerOwnerId (server-only).
@@ -64,13 +66,10 @@
                  Default {20,1}. Client auto-roll wait: 0.1 / RollSpeedMul
 ]]
 
-local SCRIPT_VERSION = "1.3.3"
+local SCRIPT_VERSION = "1.3.4"
 
 -- Raw URL this script is hosted at (auto-execute / queue_on_teleport)
 local SCRIPT_URL = "https://raw.githubusercontent.com/headshot7535-png/RNG-Heroes/refs/heads/main/RNG%20Heroes"
-
-local GEN = (_G.ScriptGen or 0) + 1
-_G.ScriptGen = GEN
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -93,11 +92,15 @@ if not LP then return end
 
 ----------------------------------------------------------------
 -- Cleanup / tracking
+-- NexusLib names ScreenGui = "NexusLib_" .. title:gsub("%s","")
+-- so "RNG Heroes | v1.3.x" → "NexusLib_RNGHeroes|v1.3.x" (NOT NexusLib_RNGHeroes).
+-- Old cleanup looked for the wrong exact name → re-exec left prior version GUIs alive.
 ----------------------------------------------------------------
 local _conns, _threads = {}, {}
 local _remotes = {}
 local _lastRemoteAt = {} -- [remoteName] = os.clock()
 local _remoteCache = {} -- [remoteName] = { t = clock, v = lastInvokeResult }
+local Win -- forward; set when NexusLib window is created
 local _session = {
 	boughtUpgrade = {}, -- [id] = os.clock() last fire
 	boughtPrestige = {},
@@ -126,6 +129,46 @@ end
 local function addThread(t)
 	if t then _threads[#_threads + 1] = t end
 	return t
+end
+
+-- Destroy every RNG Heroes / NexusLib window from prior runs (any version).
+local function destroyRngHeroesGuis()
+	pcall(function()
+		local w = _G.RNGHeroes_Win
+		if w and type(w.Destroy) == "function" then
+			w:Destroy()
+		end
+	end)
+	_G.RNGHeroes_Win = nil
+	pcall(function()
+		local gui = _G.RNGHeroes_Gui
+		if gui and gui.Parent then
+			gui:Destroy()
+		end
+	end)
+	_G.RNGHeroes_Gui = nil
+	pcall(function()
+		if Win and type(Win.Destroy) == "function" then
+			Win:Destroy()
+		end
+	end)
+	Win = nil
+	pcall(function()
+		local pg = LP:FindFirstChildOfClass("PlayerGui")
+		if not pg then return end
+		for _, c in ipairs(pg:GetChildren()) do
+			if c:IsA("ScreenGui") then
+				local n = c.Name
+				-- Exact legacy name + versioned NexusLib titles (spaces stripped)
+				if n == "NexusLib_RNGHeroes"
+					or n:sub(1, #"NexusLib_RNGHeroes") == "NexusLib_RNGHeroes"
+					or n:find("RNGHeroes", 1, true)
+				then
+					pcall(function() c:Destroy() end)
+				end
+			end
+		end
+	end)
 end
 
 local function cleanupAll()
@@ -169,19 +212,34 @@ local function cleanupAll()
 		RunService:UnbindFromRenderStep("RNGHeroes_LootMagnet")
 	end)
 
+	-- Clear status before tearing down Win (best-effort)
 	pcall(function()
-		local gui = LP.PlayerGui:FindFirstChild("NexusLib_RNGHeroes")
-		if gui then gui:Destroy() end
+		if Win and Win.Status then
+			Win:Status("")
+		end
 	end)
+
+	destroyRngHeroesGuis()
 end
 
+-- Kill previous instance FIRST (before gen bump / new UI)
 if _G.RNGHeroesCleanup then
 	pcall(_G.RNGHeroesCleanup)
 end
+destroyRngHeroesGuis()
+pcall(function()
+	RunService:UnbindFromRenderStep("RNGHeroes_LootMagnet")
+end)
+
+-- Unified kill token (stable key + legacy ScriptGen so older loops also die)
+local GEN = math.max(tonumber(_G.RNGHeroes_Gen) or 0, tonumber(_G.ScriptGen) or 0) + 1
+_G.RNGHeroes_Gen = GEN
+_G.ScriptGen = GEN
+
 _G.RNGHeroesCleanup = cleanupAll
 
 local function alive()
-	return _G.ScriptGen == GEN
+	return _G.RNGHeroes_Gen == GEN and _G.ScriptGen == GEN
 end
 
 ----------------------------------------------------------------
@@ -600,7 +658,6 @@ end
 ----------------------------------------------------------------
 -- Status / Win ref (filled after GUI)
 ----------------------------------------------------------------
-local Win
 local function status(msg)
 	if Win and Win.Status then
 		pcall(function() Win:Status(msg) end)
@@ -2175,8 +2232,10 @@ end
 local function buildQueuePayload(url)
 	return ([[
 -- RNG Heroes teleport loader
+if _G.RNGHeroes_TP_BOOT and (tick() - _G.RNGHeroes_TP_BOOT) < 8 then return end
 if _G.RNGH_TP_BOOT and (tick() - _G.RNGH_TP_BOOT) < 8 then return end
-_G.RNGH_TP_BOOT = tick()
+_G.RNGHeroes_TP_BOOT = tick()
+_G.RNGH_TP_BOOT = _G.RNGHeroes_TP_BOOT
 local _u = %q
 local function rnghGet(u)
 	local ok, s = pcall(function() return game:HttpGet(u) end)
@@ -2191,6 +2250,7 @@ end
 task.defer(function()
 	if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
 	task.wait(0.6)
+	-- Prefer local OR URL (never both)
 	local src = loadLocalScript()
 	if not src then src = rnghGet(_u) end
 	if src then pcall(function() loadstring(src)() end) end
@@ -2203,7 +2263,11 @@ local function buildReconnectLoader(url)
 	return ([[
 -- RNG Heroes reconnect loader (auto-generated)
 if tostring(game.GameId) ~= %q then return end
+-- Claim boot token immediately so sibling autoexec copies cannot race-load
+if _G.RNGHeroes_TP_BOOT and (tick() - _G.RNGHeroes_TP_BOOT) < 8 then return end
 if _G.RNGH_TP_BOOT and (tick() - _G.RNGH_TP_BOOT) < 8 then return end
+_G.RNGHeroes_TP_BOOT = tick()
+_G.RNGH_TP_BOOT = _G.RNGHeroes_TP_BOOT
 local _u = %q
 local function rnghGet(u)
 	local ok, s = pcall(function() return game:HttpGet(u) end)
@@ -2218,7 +2282,6 @@ end
 task.defer(function()
 	if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
 	task.wait(0.8)
-	if _G.RNGH_TP_BOOT and (tick() - _G.RNGH_TP_BOOT) < 8 then return end
 	if _G.RNGH_BootAt and (tick() - _G.RNGH_BootAt) < 5 then return end
 	local HS = game:GetService("HttpService")
 	if readfile and isfile and isfile("RNGHeroes_queue_arm.json") then
@@ -2230,7 +2293,7 @@ task.defer(function()
 			end
 		end
 	end
-	_G.RNGH_TP_BOOT = tick()
+	-- Prefer local OR URL (never both)
 	local src = loadLocalScript()
 	if not src then src = rnghGet(_u) end
 	if src then pcall(function() loadstring(src)() end) end
@@ -2253,7 +2316,7 @@ local function installReconnectLoader()
 	if type(url) ~= "string" or url == "" then return false end
 	if type(writefile) ~= "function" then return false end
 	local loader = buildReconnectLoader(url)
-	local wrote = false
+	local wrotePath = nil
 	for _, path in ipairs(_autoexecPaths) do
 		local ok = pcall(function()
 			if type(makefolder) == "function" then
@@ -2264,9 +2327,24 @@ local function installReconnectLoader()
 			end
 			writefile(path, loader)
 		end)
-		if ok then wrote = true end
+		if ok then
+			wrotePath = path
+			break -- one file only — multiple copies race on executor autoexec
+		end
 	end
-	return wrote
+	-- Remove duplicate autoexec copies so only one boot path exists
+	if wrotePath and type(delfile) == "function" then
+		for _, path in ipairs(_autoexecPaths) do
+			if path ~= wrotePath then
+				pcall(function()
+					if type(isfile) == "function" and isfile(path) then
+						delfile(path)
+					end
+				end)
+			end
+		end
+	end
+	return wrotePath ~= nil
 end
 
 local function uninstallReconnectLoader()
@@ -2901,6 +2979,8 @@ if not NexusLib or not NexusLib.Window then
 end
 
 Win = NexusLib:Window({ title = "RNG Heroes | v" .. SCRIPT_VERSION, width = 820, height = 560 })
+_G.RNGHeroes_Win = Win
+_G.RNGHeroes_Gui = Win and Win._screen
 
 -- NexusLib minimize toggle is local `Icon` (ImageButton, mid-left by default).
 -- No Window cfg for its Position — pin top-left below the Roblox top bar.
